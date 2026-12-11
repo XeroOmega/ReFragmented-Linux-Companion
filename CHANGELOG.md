@@ -2,6 +2,70 @@
 
 All notable changes to the **ReFragmented Linux Toolkit** since the Wine-only release are documented in this file.
 
+## [Patch 4.10] - Steam Deck Gaming Mode confirmed
+
+No worker reinstall is needed: the worker is unchanged from Patch 4.4. Confirmed working on a Steam Deck in Desktop Mode and Gaming Mode (mouse look, L4/R4 toggles, scroll zoom, Exit game). Rechecked on a desktop: X11 with the real game under both file names, key remapping, `--block-real-keys`, Wine and Proton runner handling, and the Wayland worker's tests.
+
+### Fixed
+- Mouse look on XWayland (Steam Deck Desktop and Gaming Mode): the pointer drifted to the screen edge instead of staying centred, because XWayland ignores pointer warps unless the cursor is hidden while the pointer is confined. The helper now hides the cursor with XFixes while mouse look is on, so XWayland locks the pointer and keeps it centred, and shows it again when mouse look ends (the X server also does so if the helper dies). On X11 desktops the cursor is now hidden during mouse look too.
+- A runner saved as the real file behind the system `wine` (such as `/usr/bin/wine-stable` reached through Debian/Ubuntu alternatives) was shown as `usr`. It is now shown as **System Wine**. It always ran the right Wine.
+
+### Added
+- The helper logs `Scroll wheel input received.` the first time a wheel event arrives, so `last-run.log` shows whether the Deck sends any.
+- Turning scroll zoom on while mouse look is off prints a note that the wheel is only read during mouse look.
+- Steam Deck advice (in the helper's hint and the README): set the left trackpad to Scroll Wheel for scroll zoom.
+- The helper logs `Ignored f9 (scroll zoom): ...` (or the mouse look key) when the key arrives while no game window has focus, and says whether the game is running, so `last-run.log` shows why a toggle did nothing.
+- README: the exact Steam Input bindings confirmed on a Deck (trackpad click, left trackpad as Scroll Wheel, L4/R4 = F8/F9), and a note to turn mouse look off before using menus or quitting.
+- The helper logs `Sending the first virtual key press (...)` once per run, so a log shows whether a problem started at the first virtual input.
+
+### Changed
+- **Gamescope mitigation.** One Deck run froze the whole system at the helper's first virtual input in Gaming Mode (gamescope logged `gamescope_ei: Unhandled libei event!`); the next run was fine, so it looks like an intermittent gamescope bug. Under gamescope the helper now waits 0.5 s after the game window first has focus before sending any virtual input, and warps the pointer back to the centre at most 20 times a second unless it is more than 48 px away. Pointer motion between warps is tracked, so camera movement is unchanged (checked against the real game under X11: the same tap rate with and without the gamescope path). This is a mitigation, not a confirmed fix, but the freeze has not come back in later Deck tests.
+- The renderer hint from Patch 4.9 now warns about **Automatic** only with Proton, where it failed on the Deck. Under Wine on desktops Automatic worked, so the hint was noise there. **DirectX 12** is still flagged for every runner.
+- Tests: checks for the 4.9 additions (renamed game files, runner ranking, the most recent Steam account, the renderer hint for each runner, a quoted `ID="steamos"`) and the System Wine label.
+
+## [Patch 4.9] - Steam Deck test fixes and the game's new file names
+
+Built during the first Steam Deck test; its changes ship in Patch 4.10.
+
+No worker reinstall is needed: the worker is unchanged from Patch 4.4. Tested on a real Steam Deck (SteamOS, GE-Proton9-5) in Desktop Mode and Gaming Mode.
+
+### Fixed
+- **The game's new file names.** Client v0.1.753a renamed `Re-Fragment Launcher.exe` to `Epitaph Launcher.exe` and `Data/Re-Fragment.exe` to `Data/Epitaph.exe`, and the launcher renames them itself when it updates. The installation check, prefix discovery, the launch, the setup help and game window detection now accept both names. Before, an updated install failed `--check-only` and mouse look could not find the game window.
+- Runner auto-selection ranked runners in reverse folder order, so a Steam Deck picked **Proton Hotfix** first. Runners are now ranked: System Wine, then GE-Proton and stable Valve Proton (newest first, GE-Proton on a tie), then Proton Experimental, then the rest (Hotfix, betas, tkg, ULWGL, ...).
+- The "Wayland detected with X11 backend" warning no longer appears on SteamOS or under gamescope, where X11 is the intended backend.
+- `--create-shortcuts` added the Steam shortcut to every account in `userdata`, creating a `shortcuts.vdf` for accounts that never had one. It now uses the account that signed in most recently (from `loginusers.vdf`), and falls back to all accounts only if that is unknown.
+- The wrapper's SteamOS check now also matches `ID="steamos"` in `/etc/os-release`.
+- `tests/test_x11.py` now finds the python-xlib copy from `--install-xlib`, so it runs on SteamOS.
+
+### Added
+- On SteamOS the helper prints how to reach F8/F9 on the Deck (map L4/R4 in the controller layout, or `--bind`), since the Deck has no F-keys.
+- The X11 helper logs a line when Steam's **Exit game** or Ctrl+C stops it, so `last-run.log` shows that keys and the pointer were released.
+- `--check-only` and the launch print a hint when the game's renderer is Automatic or DirectX 12, which fails under Proton with "Could not start the graphics device ... Parent device is lost". The README has a troubleshooting entry for it.
+- README: installing .NET 4.8 into a Proton prefix, including with the Protontricks Flatpak on a Steam Deck.
+
+## [Patch 4.8] - Steam Deck support
+
+No worker reinstall is needed: the worker is unchanged from Patch 4.4. **Untested on real Steam Deck hardware**: tested on desktop Linux imitating SteamOS and Gaming Mode.
+
+### Added
+- **Steam Deck (SteamOS) support** for Desktop Mode and Gaming Mode, with no root and no changes to the read-only system. See the new Steam Deck section in the README for setup, the Gaming Mode shortcut, and a suggested Steam Input layout.
+- `--install-xlib` installs python-xlib for your user only, into `~/.local/share/refragmented-linux/python-libs`, using a temporary venv and pip. The companion finds it automatically, and `--cleanup` removes it. It also helps on any distribution without root or without a python-xlib package.
+- The launcher wrapper's output is saved to `~/.local/share/refragmented-linux/last-run.log` when it runs without a terminal (Gaming Mode, or the application menu). `--remove-shortcuts` and `--cleanup` remove it.
+
+### Changed
+- `--backend auto` now picks the X11 backend on SteamOS (in both modes) and in any gamescope session, because the game runs in XWayland there.
+- In Gaming Mode the wrapper never tries to open a terminal, even on a first run: it runs without prompts and logs instead.
+- Asking for the Wayland worker on SteamOS now stops with an explanation and points to the X11 backend.
+- The missing-Xlib error lists the Fedora and Arch packages as well as apt, and mentions `--install-xlib`. On SteamOS it suggests `--install-xlib` only.
+
+## [Patch 4.7] - Wine ntlm_auth check
+
+No worker reinstall is needed: the worker is unchanged from Patch 4.4.
+
+### Added
+- When the runner is Wine and `ntlm_auth` is not installed, the companion now prints a hint before launch with the install command for each distribution (`sudo apt install winbind` on Debian, Ubuntu, Linux Mint and Pop!_OS, plus Fedora, Arch and openSUSE). Without it, Wine prints `err:winediag:ntlm_check_version ntlm_auth was not found` and `no NTLM support`. The game normally works anyway, as confirmed on Linux Mint 22.3 Xfce, but installing it removes the error. The hint also appears with `--check-only`, and it isn't shown for Proton.
+- README troubleshooting table: entries for the `ntlm_auth` message and for the harmless .NET `AsyncCausalityTracer` / `RoGetActivationFactory` lines. The `CoGetContextToken` entry now says it's harmless when the launcher works.
+
 ## [Patch 4.6] - settings are remembered
 
 No worker reinstall is needed: the worker is unchanged from Patch 4.4.

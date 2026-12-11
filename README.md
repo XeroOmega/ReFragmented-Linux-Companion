@@ -12,6 +12,7 @@ It never modifies the game's files, and it does not distribute the game or its a
 - [Controls](#controls)
 - [Saved defaults](#saved-defaults)
 - [Desktop and Steam shortcuts](#desktop-and-steam-shortcuts)
+- [Steam Deck](#steam-deck)
 - [First-time runner setup](#first-time-runner-setup)
 - [Wayland input worker](#wayland-input-worker)
 - [Command-line options](#command-line-options)
@@ -25,7 +26,8 @@ It never modifies the game's files, and it does not distribute the game or its a
 - **Mouse buttons and extra keys** for the Circle, Cross, Square, and Triangle buttons.
 - **Remappable controls:** move any of the helper's controls to other keys or mouse buttons, including the side buttons. Keys the game uses are blocked, and controllers are never touched.
 - **Optional real-key blocking:** stop your physical `I J K L X Z F M` presses from reaching the game while the helper's own presses still work.
-- **Locked to the game:** the game window is found from `Re-Fragment.exe` (by window class, process ID, and your Wine/Proton prefix), so title changes between patches don't matter. The mouse is released automatically when the game loses focus or exits.
+- **Locked to the game:** the game window is found from the game client, `Epitaph.exe` or the older `Re-Fragment.exe`, by window class, process ID, and your Wine/Proton prefix, so title changes between patches don't matter. The mouse is released automatically when the game loses focus or exits.
+- **Steam Deck support** in Desktop Mode and Gaming Mode, with no root, no system changes, and a one-command user-only install of python-xlib.
 - **Wayland support** through a separately authorized, focus-locked evdev/uinput worker, with an optional scoped passwordless launch.
 - **Runner and prefix discovery:** System Wine, Valve Proton, Proton-GE, Lutris, Bottles, and Heroic runners (newest Proton-GE first), and any prefix that contains the game. When several are found, you pick from a numbered list.
 - **Remembers your settings** in `~/.config/refragmented-linux/config.json`: options you type are kept for the next run, and the first run offers to save everything it detected.
@@ -34,7 +36,7 @@ It never modifies the game's files, and it does not distribute the game or its a
 
 ## Requirements
 
-- Linux with an X11 or Wayland desktop session.
+- Linux with an X11 or Wayland desktop session, or a Steam Deck (SteamOS); see [Steam Deck](#steam-deck).
 - Python 3.10 or newer.
 - **Wine**, **Valve Proton**, or **Proton-GE**. Wine must be on your `PATH`; Proton and the Lutris, Bottles, and Heroic runners are found in their standard locations.
 - Your own extracted, working .hack//Re-Fragment installation.
@@ -48,6 +50,8 @@ sudo apt install python3 python3-xlib
 # Wayland (the worker needs the system Python; python3-xlib lets the companion check game focus under XWayland)
 sudo apt install python3 python3-evdev python3-xlib sudo
 ```
+
+No root access, or a distribution without the package? `python3 refragmented-linux.py --install-xlib` installs python-xlib for your user only.
 
 The X11 backend needs the XTEST extension but no special permissions. For the Wayland worker, install the distribution's `python3-evdev` package, not a user-local copy. The worker's installer also needs udev, an `input` group, and the `sudo`, `useradd`, `runuser`, `pgrep`, `udevadm`, and `modprobe` tools.
 
@@ -188,9 +192,67 @@ The wrapper opens a terminal only when it needs one:
 - **First run** (no saved runner and prefix yet), so you can choose them and answer the save prompt.
 - **Password needed** (Wayland without the passwordless rule), so you can type your sudo password.
 
-Otherwise it starts without a terminal. It uses `$TERMINAL` if you set one, then `cosmic-term` on COSMIC, then the first installed of `x-terminal-emulator`, kitty, alacritty, wezterm, konsole, gnome-terminal, xfce4-terminal, mate-terminal, lxterminal, cosmic-term, and xterm. Re-run `--create-shortcuts` after updating the toolkit so the wrapper stays current.
+Otherwise it starts without a terminal, and its output goes to `~/.local/share/refragmented-linux/last-run.log`. In Steam Deck Gaming Mode it never opens a terminal; see [Steam Deck](#steam-deck). When it does open one, it uses `$TERMINAL` if you set one, then `cosmic-term` on COSMIC, then the first installed of `x-terminal-emulator`, kitty, alacritty, wezterm, konsole, gnome-terminal, xfce4-terminal, mate-terminal, lxterminal, cosmic-term, and xterm. Re-run `--create-shortcuts` after updating the toolkit so the wrapper stays current.
 
 The Steam shortcut is identified by the wrapper path it launches, so your own shortcuts are never changed, even one with the same name. Updating keeps Steam's data for it, such as artwork, play time, and collections. Before the first change, your original `shortcuts.vdf` is kept as `shortcuts.vdf.refragmented-orig.bak`, and `shortcuts.vdf.bak` holds the version before the latest change. Close Steam first, because it can overwrite `shortcuts.vdf` when it exits, and start it again afterwards to see the shortcut.
+
+## Steam Deck
+
+> **Tested on a Steam Deck (SteamOS, December 2026)** with GE-Proton9-5: `--install-xlib`, `--check-only`, a Desktop Mode launch with F8/F9 mouse look and scroll zoom, `--create-shortcuts`, and Gaming Mode with mouse look, the L4/R4 toggles, scroll zoom, and Exit game. The Deck has no F-keys: map the back buttons to F8/F9 as described in [Playing in Gaming Mode](#playing-in-gaming-mode), or use a keyboard.
+
+On SteamOS the toolkit uses the **X11 backend** automatically, in both modes. The game runs in XWayland there (Gaming Mode's gamescope always uses it), so the helper needs no root, no worker, and no changes to the read-only system. The Wayland input worker is not supported on SteamOS: it would need a sudo password and files in the system folders, which SteamOS updates replace.
+
+### One-time setup (Desktop Mode)
+
+1. Switch to Desktop Mode (Steam button > Power > Switch to Desktop) and open **Konsole**.
+2. Put `refragmented-linux.py` in a folder, for example `~/ReFragmented`, and install python-xlib for your user. It downloads from PyPI, needs no password, and survives SteamOS updates:
+
+   ```bash
+   cd ~/ReFragmented
+   python3 refragmented-linux.py --install-xlib
+   ```
+
+3. Set up the game in a Proton prefix as described in [Proton or Proton-GE](#proton-or-proton-ge), then run the companion once from Konsole so it finds your runner and prefix and saves them:
+
+   ```bash
+   python3 refragmented-linux.py --runner proton
+   ```
+
+   Check that the launcher opens and that mouse look works with the trackpad (F8), then close the game. The Deck has no F8 key: use a USB or Bluetooth keyboard, the on-screen keyboard (Steam + X), or bind other keys with `--bind`.
+4. Quit Steam (Steam menu > Exit; closing the window is not enough), then create the shortcuts:
+
+   ```bash
+   python3 refragmented-linux.py --create-shortcuts
+   ```
+
+5. Return to Gaming Mode with the **Return to Gaming Mode** icon. **ReFragmented** is in your Library under Non-Steam.
+6. Set up its controller layout as in the table under [Playing in Gaming Mode](#playing-in-gaming-mode): on the game's page, select the controller icon, then **Edit Layout**. The back buttons are under **Back Grips**, the trackpads under **Trackpads**.
+
+Do not set a compatibility tool (Proton) on the **ReFragmented** shortcut in Steam: it starts a Linux script, and the companion starts Proton itself.
+
+### Playing in Gaming Mode
+
+Start **ReFragmented** from your Library. The wrapper runs without a terminal in Gaming Mode, so there are no prompts: everything comes from your saved defaults. The helper's output goes to `~/.local/share/refragmented-linux/last-run.log`. Read it in Desktop Mode if something doesn't work.
+
+The game supports the Deck's controls as a controller, and the helper never touches controllers, so you can use both. For mouse look and the helper's keys, set up the shortcut's controller layout (controller icon on the game's page > Edit Layout) with these Steam Input bindings, confirmed on a Deck:
+
+| Deck control | Steam Input binding | What it does |
+| --- | --- | --- |
+| Right trackpad | *Mouse* (already set by the gamepad-with-mouse-trackpad template) | Moves the camera while mouse look is on |
+| Right trackpad click | Left Mouse Click | Circle while mouse look is on |
+| Left trackpad | *Scroll Wheel*, with Clockwise = Mouse Scroll Down and Counter-clockwise = Mouse Scroll Up | Scroll zoom (the Deck sends no wheel input otherwise) |
+| L4 | Keyboard F8 | Mouse look on/off |
+| R4 | Keyboard F9 | Scroll zoom on/off |
+
+Optionally, set **L5/R5** to Mouse back/forward and bind them to Triangle and Square with `--bind` in Desktop Mode (see [Remapping controls](#remapping-controls)). A trigger set to Right Mouse Click gives Cross.
+
+While mouse look is on, the mouse buttons act as Circle and Cross and the wheel only works then too, so turn mouse look on (L4) before scroll zoom (R4). **Turn mouse look off (L4) before using menus or quitting**, because clicks go to the game as Circle/Cross instead of selecting things. If a key seems to do nothing, check `last-run.log`: a line starting with `Ignored` means the key arrived while the game window didn't have focus.
+
+If the Deck ever freezes when mouse look starts in Gaming Mode, hold the power button for about 10 seconds to restart it. That has happened once, in gamescope rather than the helper, and the helper now eases its first input under gamescope to avoid it. If it happens again, please share `~/.local/share/refragmented-linux/last-run.log` from that run: the line before the freeze shows how far it got.
+
+### Removing it
+
+`python3 refragmented-linux.py --cleanup` in Konsole removes the shortcuts, saved settings, the log, and the python-xlib copy from `--install-xlib`. Quit Steam first, as for creating shortcuts.
 
 ## First-time runner setup
 
@@ -204,10 +266,12 @@ The default prefix is `~/.wine-refragmented`, with the game here (the tree shows
 
 ```text
 ~/.wine-refragmented/drive_c/Games/Re-Fragmented/
-├── Re-Fragment Launcher.exe
+├── Epitaph Launcher.exe
 └── Data/
-    └── Re-Fragment.exe
+    └── Epitaph.exe
 ```
+
+The game renamed these files in client v0.1.753a (December 2026); older copies use `Re-Fragment Launcher.exe` and `Data/Re-Fragment.exe`, and the companion accepts both. The launcher renames them itself when it updates.
 
 With your extracted game in `~/Downloads/Re-Fragmented`:
 
@@ -219,7 +283,7 @@ mkdir -p "$WINEPREFIX/drive_c/Games/Re-Fragmented"
 cp -rL "$HOME/Downloads/Re-Fragmented/." "$WINEPREFIX/drive_c/Games/Re-Fragmented/"
 ```
 
-Then run `python3 refragmented-linux.py`. The game client itself (`Data/Re-Fragment.exe`) doesn't need .NET.
+Then run `python3 refragmented-linux.py`. The game client itself (`Data/Epitaph.exe`) doesn't need .NET.
 
 ### Proton or Proton-GE
 
@@ -228,10 +292,12 @@ Proton keeps its Wine prefix in a `pfx/` subfolder of the compatdata folder:
 ```text
 ~/.proton-refragmented/
 └── pfx/drive_c/Games/Re-Fragmented/
-    ├── Re-Fragment Launcher.exe
+    ├── Epitaph Launcher.exe
     └── Data/
-        └── Re-Fragment.exe
+        └── Epitaph.exe
 ```
+
+The game renamed these files in client v0.1.753a (December 2026); older copies use `Re-Fragment Launcher.exe` and `Data/Re-Fragment.exe`, and the companion accepts both. The launcher renames them itself when it updates.
 
 1. **Install Proton.** Valve Proton installs through Steam. For Proton-GE, extract a release (by hand or with ProtonUp-Qt) into `~/.local/share/Steam/compatibilitytools.d/`. `python3 refragmented-linux.py --list-runners` shows everything that was found.
 2. **Copy the game into the prefix:**
@@ -241,7 +307,20 @@ Proton keeps its Wine prefix in a `pfx/` subfolder of the compatdata folder:
    cp -rL "$HOME/Downloads/Re-Fragmented/." "$HOME/.proton-refragmented/pfx/drive_c/Games/Re-Fragmented/"
    ```
 
-3. **Launch.** The companion sets `STEAM_COMPAT_DATA_PATH` and `STEAM_COMPAT_CLIENT_INSTALL_PATH` and creates the folders Proton needs; Proton sets up the prefix on the first launch.
+3. **Install .NET Framework 4.8** (the launcher needs it). Create the prefix first, then use winetricks with the Proton build's own Wine. Without a system winetricks, as on a Steam Deck, the Protontricks Flatpak includes one:
+
+   ```bash
+   PROTON="$HOME/.steam/root/compatibilitytools.d/GE-Proton9-5"   # your Proton build
+   export STEAM_COMPAT_DATA_PATH="$HOME/.proton-refragmented" STEAM_COMPAT_CLIENT_INSTALL_PATH="$HOME/.local/share/Steam"
+   "$PROTON/proton" run cmd /c exit                                # creates the prefix
+   flatpak run --filesystem="$PROTON":ro --filesystem="$STEAM_COMPAT_DATA_PATH" \
+     --env=WINEPREFIX="$STEAM_COMPAT_DATA_PATH/pfx" --env=WINE="$PROTON/files/bin/wine" \
+     --env=WINESERVER="$PROTON/files/bin/wineserver" \
+     --command=winetricks com.github.Matoking.protontricks -q dotnet48
+   ```
+
+   With winetricks installed on the system, the last command is `WINEPREFIX="$STEAM_COMPAT_DATA_PATH/pfx" WINE="$PROTON/files/bin/wine" winetricks -q dotnet48`. It takes 10 to 20 minutes.
+4. **Launch.** The companion sets `STEAM_COMPAT_DATA_PATH` and `STEAM_COMPAT_CLIENT_INSTALL_PATH` and creates the folders Proton needs; Proton sets up the prefix on the first launch.
 
    ```bash
    python3 refragmented-linux.py --runner proton --wine-prefix "$HOME/.proton-refragmented"
@@ -287,7 +366,7 @@ Quit the companion first: `--reinstall` and `--uninstall` refuse to run while th
 
 ### Security and limits
 
-The worker fails closed and is locked to the game. Several times a second, the companion checks that `Re-Fragment.exe` is running in your prefix and that its window has focus, and tells the worker. The worker only captures the mouse and sends keys while that is true, can only send the eight game keys (`I J K L X Z F M`), and releases everything when the game loses focus or exits. The one exception is the optional `--block-real-keys`: while it is active, the worker also passes your other keyboard keys on, still only while the game has focus. If the companion goes silent for ten seconds, the worker closes its devices and exits. Wine and Proton run as your normal user and never inherit the worker's access.
+The worker fails closed and is locked to the game. Several times a second, the companion checks that the game client (`Epitaph.exe`, formerly `Re-Fragment.exe`) is running in your prefix and that its window has focus, and tells the worker. The worker only captures the mouse and sends keys while that is true, can only send the eight game keys (`I J K L X Z F M`), and releases everything when the game loses focus or exits. The one exception is the optional `--block-real-keys`: while it is active, the worker also passes your other keyboard keys on, still only while the game has focus. If the companion goes silent for ten seconds, the worker closes its devices and exits. Wine and Proton run as your normal user and never inherit the worker's access.
 
 While it runs, the worker can read raw input, so only install trusted releases. Other group memberships, ACLs, and sudo rules on your system can still grant input access on their own. Never run the companion, Wine, or Proton as root.
 
@@ -329,7 +408,7 @@ Options in the first twelve rows (`--sensitivity` to `--install-dir`) are rememb
 | `--scroll-step FLOAT` | Scroll speed relative to the mouse (`1.0` matches it), greater than 0 and at most 10 | Saved, or `1.0` |
 | `--title TEXT` | Also match windows whose title contains this text | Saved, or none |
 | `--block-real-keys {off,mouselook,always}` | Stop your real `I J K L X Z F M` presses from reaching the game; see [Blocking real game keys](#blocking-real-game-keys) | Saved, or `off` |
-| `--backend {auto,x11,evdev}` | Input backend; `auto` follows your session | Saved, or `auto` |
+| `--backend {auto,x11,evdev}` | Input backend; `auto` follows your session, and is always `x11` on SteamOS | Saved, or `auto` |
 | `--runner SPEC` | `auto`, `wine`, `proton`, a name from `--list-runners`, or a path to a `wine` binary, `proton` script, or runner folder | Saved, or detected |
 | `--proton-path PATH` | A Proton build folder or its `proton` script; can't be combined with `--runner` | Saved, or detected |
 | `--steam-path PATH` | Steam client folder | Saved, or detected |
@@ -350,7 +429,8 @@ Options in the first twelve rows (`--sensitivity` to `--install-dir`) are rememb
 | `--desktop-icon` | With `--create-shortcuts`, also put an icon in `~/Desktop` | |
 | `--remove-shortcuts` | Remove the menu entries, wrapper, and Steam shortcut, then exit | |
 | `--reinstall-worker` | Run `sudo sh wayland-worker.sh --reinstall`, then exit | |
-| `--cleanup` | After confirmation, uninstall the worker and remove `config.json` and all shortcuts | |
+| `--install-xlib` | Install python-xlib for your user only (no root; for SteamOS or when your distribution has no package), then exit | |
+| `--cleanup` | After confirmation, uninstall the worker and remove `config.json`, all shortcuts, the launch log, and python-xlib from `--install-xlib` | |
 
 Only one of the options that "exit" can be used at a time (`--bind` itself can be repeated). `python3 refragmented-linux.py --help` shows every option by group, the in-game keys, examples, and the exit codes.
 
@@ -378,10 +458,12 @@ Wine and Proton print a lot to the terminal, and most of it is harmless. These a
 | `Xlib.xauth: warning, no xauthority details available` | Python Xlib found no X authorization cookie. XWayland and most local X servers accept the connection anyway. | Nothing. The companion now hides it; if the connection really needs a cookie, you get a clear "Cannot connect" error instead. |
 | `Proton: Error while copying to ".../system32/amdxcffx64.dll": No such file or directory` | Newer Proton versions try to copy an optional AMD FSR 4 upgrade file that isn't on your system. The game doesn't use FSR 4. | Nothing. The companion prints a note about it when it starts Proton. |
 | `ntsync: up and running.` | Proton is using the kernel's fast Windows-style synchronization. | Nothing; it's good news. |
-| `Waiting for the game (Re-Fragment.exe) to start` | Shown on Wayland while only the launcher is open. | Click Play in the launcher. Mouse look works once the game window has focus. |
+| `Waiting for the game (Epitaph.exe or Re-Fragment.exe) to start` | Shown on Wayland while only the launcher is open. | Click Play in the launcher. Mouse look works once the game window has focus. |
 | `Game window focused: False` | The game is running but another window has focus. | Click the game window. |
 | `fixme:...` or `err:...` lines from Wine | Wine noting things it doesn't fully implement. | Usually nothing. Look only if the launcher or game actually fails. |
-| `CoGetContextToken apartment not initialised` | Usually a side effect of another launcher error. | Check the launcher's own dialog and the rest of the output first. |
+| `err:winediag:ntlm_check_version ntlm_auth was not found` and `no NTLM support` | Wine can't find `ntlm_auth`, Samba's helper for Windows sign-in. The game normally works without it. The companion prints this hint before launch when you use Wine. | To remove the error, install it: `sudo apt install winbind` (Debian, Ubuntu, Linux Mint, Pop!_OS), `sudo dnf install samba-winbind-clients` (Fedora), `sudo pacman -S samba` (Arch), or `sudo zypper install samba-winbind` (openSUSE). |
+| `CoGetContextToken apartment not initialised` | A .NET message about Windows COM threading that the launcher prints under Wine. Harmless when the launcher works. | Nothing, unless the launcher fails; then check its own dialog and the rest of the output. |
+| `AsyncCausalityTracer` or `RoGetActivationFactory` lines | .NET looking for an optional Windows debugging component that Wine doesn't provide. | Nothing; it's harmless. |
 | `mscoree.dll not found`, or the launcher closes at once | .NET Framework is missing from the prefix. | Install .NET 4.8; see [The launcher doesn't open](#the-launcher-doesnt-open-under-wine-net-or-wine-mono-errors). |
 | `Cannot check the patcher update service` | The launcher can't reach the update server. | Check your internet connection, then click Play again. |
 | `The installed Wayland worker is version ...` | You updated the companion but not the worker. | Accept the offered reinstall, or run `python3 refragmented-linux.py --reinstall-worker`. |
@@ -398,7 +480,7 @@ The companion adds a `Hint:` line under its own messages when there's a likely f
 
 ### `No module named 'Xlib'`
 
-Install `python3-xlib` for the Python you run the companion with. The Wayland backend needs it too.
+Install `python3-xlib` for the Python you run the companion with. The Wayland backend needs it too. On a Steam Deck, or without root, run `python3 refragmented-linux.py --install-xlib` instead: it installs python-xlib into `~/.local/share/refragmented-linux/python-libs`, where the companion finds it automatically. If it fails with a `venv` or `pip` error, your Python lacks its `venv` module; install your distribution's python-xlib package instead.
 
 ### Runner not found or ambiguous
 
@@ -415,6 +497,10 @@ The launcher needs .NET Framework 4.8. Install it into the same prefix, then run
 ```bash
 WINEPREFIX="$HOME/.wine-refragmented" winetricks -q dotnet48
 ```
+
+### "Could not start the graphics device" (Parent device is lost)
+
+The game client's renderer is set to DirectX 12, or to Automatic, which can pick DirectX 12, and that fails under Proton (and can under Wine). Its log in `Logs/Public/client-*.log` ends with this message. Set **Renderer** to **Vulkan** in the game's settings, or change `<backend>auto</backend>` to `<backend>vulkan</backend>` in `Settings/Public/settings.xml` in the game folder. `--check-only` prints a hint when the renderer is DirectX 12, or Automatic with Proton (Automatic worked under Wine on desktops).
 
 ### Mouse look doesn't turn on
 

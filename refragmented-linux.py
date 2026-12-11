@@ -25,8 +25,13 @@ from pathlib import Path
 from typing import NoReturn
 
 APP_NAME = "ReFragmented"
-LAUNCHER_EXE = "Re-Fragment Launcher.exe"
-GAME_EXE = "Re-Fragment.exe"
+# The game renamed its files in client v0.1.753a (December 2026): the launcher updates itself in
+# place, so one install can have either name. Newest name first; both are always accepted.
+LAUNCHER_EXES = ("Epitaph Launcher.exe", "Re-Fragment Launcher.exe")
+GAME_EXES = ("Epitaph.exe", "Re-Fragment.exe")
+LAUNCHER_EXE = LAUNCHER_EXES[0]
+GAME_EXE = GAME_EXES[0]
+GAME_EXE_NAMES = frozenset(name.lower() for name in GAME_EXES)
 GAME_SUBDIR = Path("drive_c/Games/Re-Fragmented")
 
 WORKER_ACCOUNT = "refragmented-input"
@@ -80,6 +85,10 @@ DESKTOP_DIR = DATA_HOME / "applications"
 DESKTOP_FILE = DESKTOP_DIR / "refragmented-linux.desktop"
 WRAPPER_DIR = DATA_HOME / "refragmented-linux"
 WRAPPER_SCRIPT = WRAPPER_DIR / "launch-refragmented.sh"
+WRAPPER_LOG = WRAPPER_DIR / "last-run.log"  # output of launches without a terminal (Gaming Mode, menus)
+# python-xlib installed by --install-xlib for systems without a package manager (SteamOS).
+USER_LIBS = WRAPPER_DIR / "python-libs"
+OS_RELEASE = Path("/etc/os-release")
 
 # Steam client locations relative to the home directory, most common first.
 STEAM_ROOT_CANDIDATES = (
@@ -272,7 +281,28 @@ def discover_runners(steam_path: Path | None = None) -> list[Runner]:
                 steam_root=primary_steam if kind == "proton" else None,
             )
 
-    return runners
+    return sorted(runners, key=runner_preference)  # stable: same rank keeps discovery order
+
+
+_RUNNER_VERSION = re.compile(r"(\d+)(?:[.-](\d+))?")
+
+
+def runner_preference(runner: Runner) -> tuple:
+    """Sort key, best default first. System Wine stays first (it is only there when installed on
+    purpose); then GE-Proton and stable Valve Proton, newest first (GE wins a tie); then Proton
+    Experimental; then the rest (Hotfix, betas, tkg, ULWGL, Lutris, Heroic...), newest first."""
+    name = runner.name.lower()
+    match = _RUNNER_VERSION.search(name)
+    version = (int(match.group(1)), int(match.group(2) or 0)) if match else (0, 0)
+    if runner.name == "System Wine":
+        tier = 0
+    elif name.startswith("ge-proton") or re.fullmatch(r"proton \d+(\.\d+)?", name):
+        tier = 1
+    elif name == "proton - experimental":
+        tier = 2
+    else:
+        tier = 3
+    return (tier, -version[0], -version[1], not name.startswith("ge-proton"))
 
 
 def runner_from_path(path: Path, steam_path: Path | None) -> Runner:
@@ -292,6 +322,9 @@ def runner_from_path(path: Path, steam_path: Path | None) -> Runner:
         name = path.parent.name
     else:
         name = path.parent.parent.name if path.parent.name == "bin" else path.name
+        sys_wine = shutil.which("wine")
+        if sys_wine and Path(sys_wine).resolve() == path.resolve():
+            name = "System Wine"  # e.g. a saved /usr/bin/wine-stable reached through alternatives
     return Runner(
         name=name or str(path),
         kind=kind,
@@ -427,7 +460,7 @@ def discover_prefixes(steam_path: Path | None = None) -> list[PrefixCandidate]:
         if real in seen:
             return
         kind = prefix_kind(base)
-        has_game = any(is_file(pf / GAME_SUBDIR / LAUNCHER_EXE) for pf in (base, base / "pfx"))
+        has_game = any(launcher_in(pf / GAME_SUBDIR) for pf in (base, base / "pfx"))
         if has_game or base in named_defaults:
             seen.add(real)
             candidates.append(PrefixCandidate(base, kind, has_game))
@@ -886,9 +919,53 @@ def detect_session() -> str:
         return "x11"
 
 
+def os_release_id(path: Path | None = None) -> str:
+    """The ID= field of /etc/os-release, lowercase ("steamos" on a Steam Deck), or "" if unknown."""
+    try:
+        path = path or OS_RELEASE
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("ID="):
+                return line[3:].strip().strip('"').lower()
+    except OSError:
+        pass
+    return ""
+
+
+def is_steamos() -> bool:
+    return os_release_id() == "steamos"
+
+
+def in_gamescope_session() -> bool:
+    """True in Steam Deck Gaming Mode (or any gamescope session), where games run in XWayland."""
+    return "gamescope" in os.environ.get("XDG_CURRENT_DESKTOP", "").lower() or bool(
+        os.environ.get("GAMESCOPE_WAYLAND_DISPLAY"))
+
+
+# gamescope (Steam Deck Gaming Mode) passes XTEST input and pointer warps on through libei, and a
+# Deck once froze at the helper's first virtual input there ("gamescope_ei: Unhandled libei
+# event!"). Under gamescope the helper therefore waits briefly after the game window first has
+# focus before its first virtual input, and warps the pointer back to the centre less often
+# (motion is tracked between warps, so none is lost). This is a mitigation, not a known fix.
+GAMESCOPE_FIRST_INPUT_DELAY = 0.5  # seconds after the game window first has focus
+GAMESCOPE_WARP_INTERVAL = 0.05     # at most 20 warps a second...
+GAMESCOPE_WARP_MARGIN = 48         # ...unless the pointer is this far (px) from the centre
+
+
+STEAM_DECK_TOGGLE_HINT = (
+    "Steam Deck: the built-in controls have no F8/F9. In Gaming Mode open the game's controller "
+    "settings (Edit Layout > Back Grips) and set L4 to Keyboard F8 and R4 to Keyboard F9, or bind other "
+    "keys with --bind capture=KEY --bind scroll_mode=KEY. The right trackpad is the mouse. For scroll "
+    "zoom, set the left trackpad to Scroll Wheel there too: the Deck has no wheel by default, and the "
+    "wheel only works while mouse look is on.")
+
+
 def resolve_backend(requested: str) -> str:
     if requested != "auto":
         return requested
+    # On SteamOS and under gamescope the game runs in XWayland, and the X11 backend there needs no
+    # root, no installed worker and no extra packages besides python-xlib, so it is the default.
+    if is_steamos() or in_gamescope_session():
+        return "x11"
     return "evdev" if detect_session() == "wayland" else "x11"
 
 
@@ -986,7 +1063,19 @@ requested_backend() {{
     printf 'auto'
 }}
 
+in_gamescope() {{
+    [[ "${{XDG_CURRENT_DESKTOP:-}}" == *[Gg]amescope* || -n "${{GAMESCOPE_WAYLAND_DISPLAY:-}}" ]]
+}}
+
+is_steamos() {{
+    grep -qxE 'ID="?steamos"?' /etc/os-release 2>/dev/null
+}}
+
 needs_terminal() {{
+    # Steam Deck Gaming Mode has no terminal to open: run without one (output goes to the log).
+    if in_gamescope; then
+        return 1
+    fi
     # First-time run: no saved runner/prefix yet -> open a terminal for setup and the save prompt
     if [[ ! -f "$CONFIG_FILE" ]] || ! grep -q '"wine_prefix"' "$CONFIG_FILE"; then
         return 0
@@ -995,7 +1084,9 @@ needs_terminal() {{
     local backend
     backend="$(requested_backend)"
     if [[ "$backend" == "auto" ]]; then
-        if [[ "$(detect_session)" == "wayland" ]]; then
+        if is_steamos; then
+            backend="x11"
+        elif [[ "$(detect_session)" == "wayland" ]]; then
             backend="evdev"
         else
             backend="x11"
@@ -1063,7 +1154,8 @@ fi
 if needs_terminal; then
     run_in_terminal
 else
-    exec python3 "$COMPANION" "${{EXTRA_ARGS[@]}}" "$@"
+    # No terminal (Gaming Mode, or a saved setup started from a menu): keep the output for troubleshooting.
+    exec python3 "$COMPANION" "${{EXTRA_ARGS[@]}}" "$@" >{q(str(WRAPPER_LOG))} 2>&1
 fi
 """
 
@@ -1232,6 +1324,32 @@ def find_steam_userdata_dirs(steam_path: Path | None = None) -> list[Path]:
     return user_dirs
 
 
+STEAM_ID64_BASE = 76561197960265728
+
+
+def most_recent_steam_account(client: Path) -> str | None:
+    """The userdata folder name (account id) of the latest Steam sign-in, from loginusers.vdf."""
+    try:
+        text = (client / "config/loginusers.vdf").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    best: tuple[int, int, str] | None = None
+    for steam_id, body in re.findall(r'"(\d{17})"\s*\{([^{}]*)\}', text):
+        fields = {k.lower(): v for k, v in re.findall(r'"([^"]+)"\s+"([^"]*)"', body)}
+        stamp = fields.get("timestamp", "0")
+        rank = (int(fields.get("mostrecent") == "1"), int(stamp) if stamp.isdigit() else 0,
+                str(int(steam_id) - STEAM_ID64_BASE))
+        best = max(best, rank) if best else rank
+    return best[2] if best else None
+
+
+def shortcut_userdata_dirs(steam_path: Path | None = None) -> list[Path]:
+    """Where to add the Steam shortcut: the last signed-in account if known, else every account."""
+    dirs = find_steam_userdata_dirs(steam_path)
+    recent = {acc for client in steam_client_dirs(steam_path) if (acc := most_recent_steam_account(client))}
+    return [d for d in dirs if d.name in recent] or dirs
+
+
 def steam_shortcut_appid(exe: str, name: str) -> int:
     """The id Steam derives for a non-Steam shortcut, so artwork and collections stay attached."""
     return (binascii.crc32((exe + name).encode("utf-8")) & 0xFFFFFFFF) | 0x80000000
@@ -1353,7 +1471,7 @@ def handle_create_shortcuts(args: argparse.Namespace) -> None:
     for path in create_desktop_entry(WRAPPER_SCRIPT, companion, desktop_copy=args.desktop_icon):
         print(f"Created .desktop shortcut:  {path}")
 
-    userdata_dirs = find_steam_userdata_dirs(args.steam_path)
+    userdata_dirs = shortcut_userdata_dirs(args.steam_path)
     if not userdata_dirs:
         print("Steam userdata directory not found; skipped Steam shortcut.")
         return
@@ -1370,7 +1488,7 @@ def handle_create_shortcuts(args: argparse.Namespace) -> None:
 
 def remove_shortcuts_items(steam_path: Path | None = None) -> list[str]:
     removed: list[str] = []
-    for path in (DESKTOP_FILE, Path.home() / "Desktop" / DESKTOP_FILE.name, WRAPPER_SCRIPT):
+    for path in (DESKTOP_FILE, Path.home() / "Desktop" / DESKTOP_FILE.name, WRAPPER_SCRIPT, WRAPPER_LOG):
         if is_file(path):
             path.unlink()
             removed.append(str(path))
@@ -1480,6 +1598,7 @@ def handle_cleanup(non_interactive: bool, steam_path: Path | None) -> None:
     print(f"  3. Remove created .desktop entries ({DESKTOP_FILE} and ~/Desktop copy if present)")
     print(f"  4. Remove launcher wrapper script ({WRAPPER_SCRIPT})")
     print("  5. Remove ReFragmented non-Steam game shortcuts from Steam (shortcuts.vdf)")
+    print(f"  6. Remove python-xlib installed with --install-xlib ({USER_LIBS}) if present")
     print("Note: Your Wine/Proton prefix and game files will NOT be deleted.\n")
 
     if non_interactive:
@@ -1504,6 +1623,9 @@ def handle_cleanup(non_interactive: bool, steam_path: Path | None) -> None:
         print(f"Removed configuration: {CONFIG_PATH}")
     else:
         print(f"Configuration not present: {CONFIG_PATH}")
+    if is_dir(USER_LIBS) and not is_symlink(USER_LIBS):
+        shutil.rmtree(USER_LIBS)
+        print(f"Removed python-xlib installed for this toolkit: {USER_LIBS}")
 
     removed = remove_shortcuts_items(steam_path)
     for item in removed:
@@ -1632,11 +1754,10 @@ def prefix_has_running_processes(matcher: PrefixMatcher) -> bool:
 
 
 def find_game_pids(matcher: PrefixMatcher) -> set[int]:
-    """PIDs of our own Re-Fragment.exe processes running in the selected prefix."""
-    target = GAME_EXE.lower()
+    """PIDs of our own game client processes (Epitaph.exe or Re-Fragment.exe) in the selected prefix."""
     pids: set[int] = set()
     for entry in _own_processes():
-        if not any(_win_basename(arg) == target for arg in _proc_cmdline(entry)):
+        if not any(_win_basename(arg) in GAME_EXE_NAMES for arg in _proc_cmdline(entry)):
             continue
         in_prefix = matcher.env_match(_proc_environ(entry))
         if in_prefix or (in_prefix is None and matcher.files_match(entry)):
@@ -1645,6 +1766,16 @@ def find_game_pids(matcher: PrefixMatcher) -> set[int]:
 
 
 # --- Installation checks and setup help ---
+
+
+def launcher_in(folder: Path) -> Path | None:
+    """The game launcher in folder, under its current or its old name, or None."""
+    return next((folder / name for name in LAUNCHER_EXES if is_file(folder / name)), None)
+
+
+def launcher_name(folder: Path) -> str:
+    found = launcher_in(folder)
+    return found.name if found else LAUNCHER_EXE
 
 
 def check_installation(prefix: Path, install: Path) -> list[str]:
@@ -1665,9 +1796,9 @@ def check_installation(prefix: Path, install: Path) -> list[str]:
             if path == drive_c:
                 break
             path = path.parent
-    for path in (install / LAUNCHER_EXE, install / "Data" / GAME_EXE):
-        if not is_file(path):
-            problems.append(f"Missing required file: {path}")
+    for folder, names in ((install, LAUNCHER_EXES), (install / "Data", GAME_EXES)):
+        if not any(is_file(folder / name) for name in names):
+            problems.append(f"Missing required file: {folder / names[0]} (or the older {names[1]})")
     if is_dir(install):
         for folder, dirs, files in os.walk(install, followlinks=False):
             for name in dirs + files:
@@ -1685,14 +1816,15 @@ def setup_help(runner: Runner | None, prefix: Path, compat_data_dir: Path, insta
         Path.home() / "Downloads/Re-Fragmented",
         Path.home() / "Downloads/Client",
     ]
-    source = next((x for x in candidates if x != install and is_file(x / LAUNCHER_EXE)), None)
+    source = next((x for x in candidates if x != install and launcher_in(x)), None)
+    launcher = launcher_name(source or install)
 
     def copy_lines() -> None:
         print(f"mkdir -p {q(str(install))}")
         if source is not None:
             print(f"cp -rL {q(str(source) + '/.')} {q(str(install) + '/')}")
         else:
-            print(f"# Change this path to the folder containing {LAUNCHER_EXE}:")
+            print(f"# Change this path to the folder containing {' or '.join(LAUNCHER_EXES)}:")
             print('SOURCE="$HOME/Downloads/Re-Fragmented"')
             print(f'cp -rL "$SOURCE/." {q(str(install) + "/")}')
 
@@ -1705,7 +1837,7 @@ def setup_help(runner: Runner | None, prefix: Path, compat_data_dir: Path, insta
         print(f"{q(str(runner.executable))} run cmd /c exit")
         copy_lines()
         print(f"cd {q(str(install))}")
-        print(f'{q(str(runner.executable))} run "{LAUNCHER_EXE}"')
+        print(f'{q(str(runner.executable))} run "{launcher}"')
     else:
         print(f"export WINEPREFIX={q(str(prefix))}")
         copy_lines()
@@ -1714,12 +1846,54 @@ def setup_help(runner: Runner | None, prefix: Path, compat_data_dir: Path, insta
         print(f"WINEPREFIX={q(str(prefix))} winetricks -q dotnet48")
         print("# Retain your working launcher configuration when copying the game.")
         print(f"cd {q(str(install))}")
-        print(f'{q(str(runner.executable)) if runner else "wine"} "{LAUNCHER_EXE}"')
+        print(f'{q(str(runner.executable)) if runner else "wine"} "{launcher}"')
     print("# Once the launcher works, close it and rerun this script.")
     print(
         "The copy command dereferences symlinks; it does not delete the original.\n"
         "If the destination is itself linked, choose a real directory inside drive_c first."
     )
+
+
+# Package that provides ntlm_auth, which Wine uses for NTLM sign-in, by distribution family.
+NTLM_AUTH_PACKAGES = (
+    ("Debian, Ubuntu, Linux Mint, Pop!_OS", "sudo apt install winbind"),
+    ("Fedora", "sudo dnf install samba-winbind-clients"),
+    ("Arch, Manjaro, CachyOS", "sudo pacman -S samba"),
+    ("openSUSE", "sudo zypper install samba-winbind"),
+)
+
+
+def game_renderer(install: Path) -> str | None:
+    """The renderer in the game's settings.xml (auto, dx12, vulkan, opengl), or None if unknown."""
+    try:
+        text = (install / "Settings/Public/settings.xml").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    match = re.search(r"<backend>\s*([A-Za-z0-9]+)\s*</backend>", text)
+    return match.group(1).lower() if match else None
+
+
+def renderer_hints(install: Path, runner_kind: str = "proton") -> list[str]:
+    """Warn about DirectX 12: it failed under Proton on a Steam Deck. 'auto' worked under Wine on
+    desktops, so it is only flagged for Proton."""
+    renderer = game_renderer(install)
+    if renderer == "dx12" or (renderer == "auto" and runner_kind == "proton"):
+        return [f"The game's renderer is '{renderer}'. Under Wine/Proton that can pick DirectX 12 and fail with "
+                "'Could not start the graphics device ... Parent device is lost'. If it does, set Renderer to "
+                f"Vulkan in the game's settings, or change <backend> to vulkan in "
+                f"{install / 'Settings/Public/settings.xml'}."]
+    return []
+
+
+def runner_hints(runner: Runner, which=shutil.which) -> list[str]:
+    """Fixes for known runner problems that can be spotted before launch."""
+    hints = []
+    if runner.kind == "wine" and which("ntlm_auth") is None:
+        installs = "; ".join(f"{distro}: {cmd}" for distro, cmd in NTLM_AUTH_PACKAGES)
+        hints.append("ntlm_auth (from Samba's winbind) is not installed, so Wine will print "
+                     "'ntlm_auth was not found' and 'no NTLM support'. The game normally works without it, "
+                     f"but installing it removes the error. {installs}.")
+    return hints
 
 
 # --- Game launch and lifetime ---
@@ -1777,7 +1951,7 @@ def start_launcher(ctx: GameContext) -> subprocess.Popen | None:
     # Also set for Proton so its wineserver -w (used for auto-exit) targets the right prefix.
     env["WINEPREFIX"] = str(ctx.prefix)
     relative = ctx.install.relative_to(ctx.prefix / "drive_c")
-    win_exe = "C:\\" + "\\".join((*relative.parts, LAUNCHER_EXE))
+    win_exe = "C:\\" + "\\".join((*relative.parts, launcher_name(ctx.install)))
     if runner.kind == "proton":
         ctx.compat_data_dir.mkdir(parents=True, exist_ok=True)
         # Make sure Windows system directories exist before Proton copies its runtime DLLs.
@@ -1827,7 +2001,7 @@ def get_window_title(disp, win) -> str:
 
 
 def is_game_window(disp, win, game_pids: set[int], title: str | None) -> bool:
-    """Match the game window by Re-Fragment.exe PID, WM_CLASS, or an optional --title substring."""
+    """Match the game window by game client PID, WM_CLASS, or an optional --title substring."""
     window_title = get_window_title(disp, win).lower()
     if "launcher" in window_title:
         return False
@@ -1841,7 +2015,7 @@ def is_game_window(disp, win, game_pids: set[int], title: str | None) -> bool:
         pass
     try:
         wm_class = win.get_wm_class() or ()
-        if any(GAME_EXE.lower() in str(part).lower() for part in wm_class):
+        if any(exe in str(part).lower() for part in wm_class for exe in GAME_EXE_NAMES):
             return True
     except Exception:
         pass
@@ -1905,15 +2079,39 @@ def clamp(value: float, limit: float = 0.12) -> float:
 
 
 def import_xlib():
+    if is_dir(USER_LIBS) and str(USER_LIBS) not in sys.path:
+        sys.path.append(str(USER_LIBS))  # installed by --install-xlib; system packages win
     try:
         from Xlib import X, XK, display
         from Xlib.ext import xtest
     except ImportError:
-        fail(
-            "Python Xlib is missing. On Ubuntu/Debian/Pop!_OS: sudo apt install python3-xlib. "
-            "Alternatively install python-xlib in a virtual environment."
-        )
+        if is_steamos():
+            fail("Python Xlib is missing. SteamOS has no package manager for it, so install it for your user "
+                 "(no root needed): python3 refragmented-linux.py --install-xlib")
+        fail("Python Xlib is missing. On Ubuntu/Debian/Mint/Pop!_OS: sudo apt install python3-xlib; "
+             "Fedora: sudo dnf install python3-xlib; Arch: sudo pacman -S python-xlib. "
+             "Without root: python3 refragmented-linux.py --install-xlib")
     return X, XK, display, xtest
+
+
+def handle_install_xlib() -> None:
+    """Install python-xlib for this user only, into USER_LIBS (no root, works on SteamOS)."""
+    with tempfile.TemporaryDirectory(prefix="refragmented-venv-") as venv:
+        print(f"Installing python-xlib into {USER_LIBS} (downloads it from PyPI)...", flush=True)
+        steps = (
+            [sys.executable, "-m", "venv", venv],
+            [str(Path(venv) / "bin/python"), "-m", "pip", "install", "--quiet", "--disable-pip-version-check",
+             "--upgrade", "--target", str(USER_LIBS), "python-xlib"],
+        )
+        for cmd in steps:
+            try:
+                status = subprocess.run(cmd).returncode
+            except OSError as exc:
+                fail(f"could not run {cmd[0]}: {exc}")
+            if status != 0:
+                fail(f"'{shlex.join(cmd[:4])} ...' failed with status {status}. Check your internet connection; "
+                     "if Python's venv module is missing, install python-xlib with your package manager instead.")
+    print(f"Installed. The companion finds it in {USER_LIBS} automatically; --cleanup removes it.")
 
 
 XAUTH_NOISE = "Xlib.xauth: warning, no xauthority details available"
@@ -1978,7 +2176,7 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
     if not d.has_extension("XTEST"):
         d.close()
         fail("The X11 server does not support XTEST.")
-    if session_type == "wayland":
+    if session_type == "wayland" and not (is_steamos() or in_gamescope_session()):
         print(
             "Warning: Wayland detected with X11 backend. Mouse capture may require --backend evdev or an X11 session.",
             flush=True,
@@ -2018,12 +2216,18 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
     held: set[str] = set()
     enabled = False
     mouse_down: set[int] = set()  # mouse buttons held during capture
+    wheel_seen = False  # logged once, so last-run.log shows whether scroll input arrives at all
     rem = [0.0, 0.0]
     taps = [CameraTapper(), CameraTapper()]
     last_tick = time.monotonic()
     retry_until = 0.0
     next_retry = 0.0
     cx = cy = 0
+    px = py = 0  # last pointer position seen (or warped to) during capture
+    gamescope = in_gamescope_session()
+    last_warp = 0.0
+    first_input_at = 0.0  # gamescope: virtual input waits until this time
+    first_input_logged = False
     f8 = EdgeToggle()
     f9 = EdgeToggle()
     scroll_zoom = settings.scroll_zoom
@@ -2061,8 +2265,14 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
         block_win = win
 
     def key(k: str, on: bool) -> None:
+        nonlocal first_input_logged
         if on == (k in held):
             return
+        if on and gamescope and time.monotonic() < first_input_at:
+            return  # retried on the next tick
+        if on and not first_input_logged:
+            first_input_logged = True
+            print(f"Sending the first virtual key press ({k}).", flush=True)
         if block_win is not None:
             # Lift the grab for this one key so the helper's own press reaches the game.
             block_win.ungrab_key(keys[k], X.AnyModifier, onerror=ignore_error)
@@ -2093,6 +2303,31 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
     def modifier_down(name: str, bitmap) -> bool:
         return any(code_down(n, bitmap) for n in modifier_codes[name])
 
+    # XWayland ignores pointer warps unless it can lock the Wayland pointer, which it does only
+    # while the cursor is hidden (XFixes) and the pointer is confined to the window by the grab.
+    # Without this the pointer drifts to the screen edge in Steam Deck Desktop and Gaming Mode.
+    # XFixes hiding is per client, so the cursor comes back by itself if the helper dies.
+    can_hide_cursor = d.has_extension("XFIXES")
+    if can_hide_cursor:
+        d.xfixes_query_version()
+    hidden_cursor_window = None
+
+    def set_cursor_hidden(win) -> None:
+        """Hide the cursor over win while mouse look is on; None shows it again."""
+        nonlocal hidden_cursor_window
+        if hidden_cursor_window is not None:
+            try:
+                hidden_cursor_window.xfixes_show_cursor()
+            except Exception:  # the window may already be gone
+                pass
+            hidden_cursor_window = None
+        if win is not None and can_hide_cursor:
+            try:
+                win.xfixes_hide_cursor()
+                hidden_cursor_window = win
+            except Exception:
+                pass
+
     def stop_capture() -> None:
         nonlocal enabled, retry_until
         retry_until = 0.0
@@ -2100,6 +2335,7 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
         mouse_down.clear()
         if enabled:
             enabled = False
+            set_cursor_hidden(None)
             d.ungrab_pointer(X.CurrentTime)
             d.sync()
             # Drop button events still queued from the grab, so they can't count at the next capture.
@@ -2111,6 +2347,8 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
           "Ctrl+C here exits.", flush=True)
     if settings.block_real_keys != "off":
         print(block_message(settings.block_real_keys), flush=True)
+    if is_steamos():
+        print(STEAM_DECK_TOGGLE_HINT, flush=True)
     # Ctrl+C sets a flag instead of interrupting an X request halfway, which would leave the
     # connection unusable for the cleanup below (releasing keys, grabs and the pointer).
     stop_requested = threading.Event()
@@ -2135,6 +2373,8 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
                         stop_capture()
                         print("Game exited. Mouse look: False", flush=True)
             w = focused_game_window(d, game_pids, settings.title)
+            if w and gamescope and not first_input_at:
+                first_input_at = now + GAMESCOPE_FIRST_INPUT_DELAY  # the game window is ready first
             bitmap = d.query_keymap()
             f8_down = action_key_down("capture", bitmap)
             f8_pressed = f8.update(f8_down, now)
@@ -2149,6 +2389,17 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
                     key("i", False)
                     key("k", False)
                     print(f"Scroll zoom (I/K on wheel): {scroll_zoom}", flush=True)
+                    if scroll_zoom and not enabled:
+                        print("Note: the scroll wheel is only read while mouse look is on; "
+                              "turn mouse look on too.", flush=True)
+            if not w and (f8_pressed or f9_pressed):
+                # Diagnostic for last-run.log: the key arrived, but no game window had focus.
+                action = "capture" if f8_pressed else "scroll_mode"
+                what = "mouse look" if f8_pressed else "scroll zoom"
+                state = (f"game running (PIDs: {sorted(game_pids)}) but its window doesn't have focus"
+                         if game_pids else "the game isn't running yet")
+                print(f"Ignored {'/'.join(settings.bindings.get(action, [])) or action} ({what}): {state}.",
+                      flush=True)
             if not w:
                 if enabled:
                     print("Mouse look: False (game window lost focus)", flush=True)
@@ -2176,8 +2427,10 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
                     g = w.get_geometry()
                     cx = g.width // 2
                     cy = g.height // 2
+                    set_cursor_hidden(w)
                     w.warp_pointer(cx, cy)
                     d.sync()
+                    px, py, last_warp = cx, cy, now
                     rem = [0.0, 0.0]
                     print("Mouse look: True", flush=True)
                 elif result in (X.AlreadyGrabbed, X.GrabFrozen) and now < retry_until:
@@ -2205,6 +2458,9 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
                 if not (enabled and w) or event.type not in (X.ButtonPress, X.ButtonRelease):
                     continue
                 if event.detail in (4, 5):  # scroll wheel up/down
+                    if not wheel_seen:
+                        wheel_seen = True
+                        print("Scroll wheel input received.", flush=True)
                     if scroll_zoom and event.type == X.ButtonPress:
                         direction = -1 if (event.detail == 4) ^ settings.invert_y else 1
                         hold = scroll_notch_hold(settings.sensitivity, scroll_step)
@@ -2216,11 +2472,15 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
                     mouse_down.discard(event.detail)
             if enabled and w:
                 pointer = w.query_pointer()
-                dx = pointer.win_x - cx
-                dy = pointer.win_y - cy
-                if dx or dy:
+                dx = pointer.win_x - px
+                dy = pointer.win_y - py
+                px, py = pointer.win_x, pointer.win_y
+                off_x, off_y = px - cx, py - cy
+                if (off_x or off_y) and (not gamescope or now - last_warp >= GAMESCOPE_WARP_INTERVAL
+                                         or max(abs(off_x), abs(off_y)) > GAMESCOPE_WARP_MARGIN):
                     w.warp_pointer(cx, cy)
                     d.sync()
+                    px, py, last_warp = cx, cy, now
                 rem[0] = clamp(rem[0] + dx * settings.sensitivity * 0.003)
                 if not scroll_zoom:
                     rem[1] = clamp(rem[1] + dy * settings.sensitivity * 0.003 * y_sign)
@@ -2248,9 +2508,12 @@ def run_x11(ctx: GameContext, settings: Settings, session_type: str) -> None:
             signal.signal(sig, handler)
         release()
         set_block(None)
+        set_cursor_hidden(None)
         d.ungrab_pointer(X.CurrentTime)
         d.sync()
         d.close()
+        if stop_requested.is_set():
+            print("Stop requested (Ctrl+C, or Steam's Exit game). Keys and pointer released.", flush=True)
 
 
 # --- Wayland (evdev worker) backend ---
@@ -2330,6 +2593,9 @@ def check_worker_version(interactive: bool) -> bool:
 def run_evdev(ctx: GameContext, settings: Settings, interactive: bool) -> None:
     if os.geteuid() == 0:
         fail("Run the companion as your normal desktop user, not root.")
+    if is_steamos():
+        fail("The Wayland input worker is not supported on SteamOS (its system files are read-only and get "
+             "replaced by updates). Use --backend x11 (or auto): games run in XWayland on the Steam Deck.")
     sudo = shutil.which("sudo")
     if not sudo:
         fail("sudo is required to authorize and install the Wayland input worker.")
@@ -2440,7 +2706,7 @@ def run_evdev(ctx: GameContext, settings: Settings, interactive: bool) -> None:
                 if game_pids:
                     print(f"Game window focused: {focused} (PIDs: {sorted(game_pids)})", flush=True)
                 else:
-                    print("Waiting for the game (Re-Fragment.exe) to start; mouse look is available once "
+                    print(f"Waiting for the game ({' or '.join(GAME_EXES)}) to start; mouse look is available once "
                           "its window has focus.", flush=True)
                 last_state = state
             # Doubles as the heartbeat: the worker releases everything after 10 s of silence.
@@ -2490,7 +2756,8 @@ def positive_float(upper: float):
 HELP_DESCRIPTION = """\
 Companion for .hack//Re-Fragment on Linux: sets up and starts the game under Wine,
 Proton or Proton-GE, and adds mouse look and mouse buttons. Uses X11 directly, or
-an installed input worker on Wayland (wayland-worker.sh).
+an installed input worker on Wayland (wayland-worker.sh). On a Steam Deck
+(SteamOS, Desktop or Gaming Mode) it always uses X11 through XWayland: no root.
 
 With no options it finds your runner and prefix (asking if there are several),
 offers to save them, checks the installation, starts the launcher, and runs the
@@ -2516,15 +2783,18 @@ examples:
   %(prog)s --runner proton --save-defaults        use (and remember) a Proton build
   %(prog)s --wine-prefix ~/.proton-refragmented --check-only
   %(prog)s --sensitivity 1.5 --scroll-zoom --scroll-step 1.25
-  %(prog)s --block-real-keys mouselook             remembered for the next runs too
+  %(prog)s --block-real-keys mouselook            remembered for the next runs too
   %(prog)s --bind triangle=q,mouse_back           Triangle on Q and the back side button
   %(prog)s --reset-bindings                       all controls back to the defaults
   %(prog)s --create-shortcuts --desktop-icon      menu entry, desktop icon, Steam shortcut
   %(prog)s --no-launch --backend x11              helper only, game started some other way
+  %(prog)s --install-xlib                         Steam Deck / no root: python-xlib for your user
 
 files:
   ~/.config/refragmented-linux/config.json        saved defaults and key bindings
-  ~/.local/share/refragmented-linux/              launcher wrapper used by shortcuts
+  ~/.local/share/refragmented-linux/              launcher wrapper used by shortcuts,
+                                                  last-run.log (output when started without a
+                                                  terminal) and python-libs (--install-xlib)
 
 exit status: 0 on success, 1 if the installation check fails, 2 on errors,
 130 when cancelled with Ctrl+C. The README's Troubleshooting section explains
@@ -2555,10 +2825,10 @@ def build_parser() -> argparse.ArgumentParser:
                                "works with it off); always: whenever the game has focus (default off)")
     controls.add_argument("--title", default=None, metavar="TEXT",
                           help=f"Also treat windows whose title contains TEXT as the game. Normally not "
-                               f"needed: the window is found from {GAME_EXE}")
+                               f"needed: the window is found from {' or '.join(GAME_EXES)}")
     controls.add_argument("--backend", choices=("auto", "x11", "evdev"), default=None,
                           help="Input backend: auto follows your session (default), x11 uses X11/XTEST, "
-                               "evdev uses the Wayland input worker")
+                               "evdev uses the Wayland input worker. auto is x11 on SteamOS and in gamescope")
 
     game = p.add_argument_group(
         "runner and prefix",
@@ -2619,6 +2889,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Remove the menu entries, launcher wrapper and Steam shortcut")
     tools.add_argument("--reinstall-worker", action="store_true",
                        help=f"Reinstall the Wayland input worker (runs 'sudo sh {WORKER_SCRIPT_NAME} --reinstall')")
+    tools.add_argument("--install-xlib", action="store_true",
+                       help="Install python-xlib for your user only, without root (for SteamOS or systems "
+                            "without the package); downloads it from PyPI")
     tools.add_argument("--cleanup", action="store_true",
                        help="After confirmation, uninstall the worker and remove config.json and all shortcuts. "
                             "Your prefix and game files are kept")
@@ -2715,7 +2988,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     exclusive = [f for f in ("cleanup", "remove_shortcuts", "create_shortcuts", "reinstall_worker",
-                             "show_defaults", "clear_defaults", "list_runners", "bind",
+                             "show_defaults", "clear_defaults", "list_runners", "bind", "install_xlib",
                              "reset_bindings", "show_bindings") if getattr(args, f) not in (None, False)]
     if len(exclusive) > 1:
         parser.error("choose only one of: " + ", ".join("--" + f.replace("_", "-") for f in exclusive))
@@ -2733,6 +3006,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.reinstall_worker:
         handle_reinstall_worker()
+        return 0
+    if args.install_xlib:
+        handle_install_xlib()
         return 0
     if args.show_defaults:
         handle_show_defaults()
@@ -2800,6 +3076,8 @@ def main(argv: list[str] | None = None) -> int:
         if runner is None or not is_file(runner.executable):
             fail("No Wine or Proton runner found. Install Wine or Proton, or pass --runner.")
         print(f"Using runner: {runner.name} ({runner.executable})", flush=True)
+        for hint in runner_hints(runner) + renderer_hints(install, runner.kind):
+            print(f"Hint: {hint}", flush=True)
         if args.check_only:
             return 0
 
