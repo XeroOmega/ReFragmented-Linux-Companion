@@ -26,12 +26,18 @@ ap.add_argument("script", nargs="?", default=str(HERE.parent / "refragmented-lin
 ARGS = ap.parse_args()
 if not os.environ.get("DISPLAY"):
     sys.exit("DISPLAY is not set: start an X server such as 'Xvfb :1 &' and run with DISPLAY=:1")
+# python-xlib installed by --install-xlib lives under the real home, which the restart below hides.
+USER_XLIB = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "refragmented-linux/python-libs"
 if not str(Path.home()).startswith(tempfile.gettempdir()):
     env = dict(os.environ, HOME=tempfile.mkdtemp(prefix="rf-test-home-"))
+    if USER_XLIB.is_dir():
+        env["RF_TEST_XLIB_DIR"] = str(USER_XLIB)
     os.execve(sys.executable, [sys.executable, "-I", str(Path(__file__).resolve()), ARGS.script], env)
 SCRIPT = Path(ARGS.script).resolve()
 spec = importlib.util.spec_from_file_location("rf", SCRIPT); rf = importlib.util.module_from_spec(spec)
 sys.modules["rf"] = rf; spec.loader.exec_module(rf)
+if os.environ.get("RF_TEST_XLIB_DIR"):
+    sys.path.append(os.environ["RF_TEST_XLIB_DIR"])  # after system packages, like the companion
 from Xlib import X, display, Xatom
 d = display.Display()
 root = d.screen().root

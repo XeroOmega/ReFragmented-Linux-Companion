@@ -34,8 +34,13 @@ It checks:
 - **Process matching:** a process in another prefix (such as `~/.wine` versus `~/.wine-refragmented`) is never mistaken for the game.
 - **Steam shortcuts:** reading and writing `shortcuts.vdf`, keeping Steam's own fields, backups, and never touching your own shortcuts.
 - **Launcher wrapper and `.desktop` entry:** `bash -n` and (if installed) `shellcheck` on the wrapper, and quoting of unusual paths.
+- **Runner hints:** the `ntlm_auth` / winbind hint appears for Wine when it is missing, and not for Proton or when it is installed.
 - **Key bindings:** defaults, reserved keys, duplicates, saving only changes, resetting, and the arguments passed to the worker.
 - **`--block-real-keys`:** loading, validation, command-line override, shortcuts, worker arguments.
+- **Game file names:** the installation check, launcher lookup and setup help accept both `Epitaph Launcher.exe` / `Data/Epitaph.exe` and the older `Re-Fragment` names.
+- **Runner choice and Steam account:** runner ranking (System Wine, then GE-Proton and stable Proton newest first, then Experimental, then the rest), a saved system Wine path keeping the name System Wine, and the Steam shortcut going to the most recently signed-in account from `loginusers.vdf`.
+- **Renderer hint:** DirectX 12 is flagged for every runner, Automatic only for Proton, and nothing without a settings file.
+- **Steam Deck:** SteamOS detection from an `os-release` file (with and without quotes, in Python and in the wrapper), Gaming Mode (gamescope) detection, `auto` choosing the X11 backend on SteamOS and in gamescope, the Wayland worker being refused on SteamOS, the wrapper running without a terminal in Gaming Mode and writing `last-run.log`, python-xlib being found in the `--install-xlib` folder, and `--cleanup` removing that folder and the log. It doesn't download anything; a real `--install-xlib` run is described under [Testing with the real game](#testing-with-the-real-game).
 - **End to end:** real runs of the CLI for `--check-only`, `--create-shortcuts`, `--remove-shortcuts`, `--bind`, `--reset-bindings`, `--show-bindings`, `--cleanup` (refused without a terminal), and the setup help printed when the check fails.
 
 ## `test_worker.py`
@@ -63,6 +68,10 @@ It checks:
 - **Backend:** the X11 helper starts and exits cleanly on Ctrl+C, remembers the options it was given, and a rerun overwrites them.
 - **`--block-real-keys`:** with a test window that records the keys it receives, real `I` and `L` presses are blocked and `Q` gets through, the helper's own camera presses still arrive, `mouselook` blocks only while mouse look is on, and keys work normally again once the helper exits.
 
+If python-xlib was installed with `--install-xlib` (as on a Steam Deck, where there is no system package), the test finds that copy too.
+
 ## Testing with the real game
 
 These scripts don't need the game. To check the controls against the real game window, run the companion under Xvfb with your prefix, start `Data/Re-Fragment.exe`, and watch the key state with `xdotool` or a small Xlib script. Keep the network off for such tests (for example with `unshare -n`) so the launcher can't update anything.
+
+To check `--install-xlib` for real, run it with `HOME` and `XDG_DATA_HOME` pointing at a temporary folder (it needs internet access to PyPI), then confirm that `python3 -I -S` (which hides your system packages) can still load Xlib through the companion's `import_xlib()`. Nothing here can stand in for a real Steam Deck: Gaming Mode, gamescope's XWayland, and Steam Input layouts have to be checked on the device.

@@ -11,7 +11,7 @@ Everything runs inside a throwaway home folder: if HOME is not already a tempora
 the script makes one and restarts itself there, so your real configuration, shortcuts and
 Steam files are never touched. Fake Steam, Proton and Wine folders are created inside it.
 """
-import argparse, dataclasses, importlib.util, json, os, shutil, subprocess, sys, tempfile, time
+import argparse, dataclasses, importlib.util, io, json, os, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -141,6 +141,12 @@ wv.write_text("no version here\n"); check("old worker has no version", rf.instal
 rf.WORKER_PATH = orig_wp
 r = rf.resolve_runner(str(steam / "compatibilitytools.d/GE-Proton9-27"), runners, False)
 check("runners: folder path -> proton", r.kind == "proton" and r.executable.name == "proton")
+sysbin = HOME / "sysbin"; sysbin.mkdir(exist_ok=True)
+real_wine = mkexe(sysbin / "wine-stable"); (sysbin / "wine").unlink(missing_ok=True); (sysbin / "wine").symlink_to(real_wine)
+saved_path = os.environ["PATH"]; os.environ["PATH"] = f"{sysbin}:{saved_path}"
+check("runners: saved system wine path keeps its name", rf.runner_from_path(real_wine, None).name == "System Wine",
+      rf.runner_from_path(real_wine, None).name)
+os.environ["PATH"] = saved_path
 check("runners: missing path errors", raises(lambda: rf.resolve_runner("/nope/wine", runners, False)))
 
 # --- prefixes ---
@@ -305,6 +311,13 @@ check("remember: runner saved as the resolved build", remr.get("runner_name") ==
 check("remember: nothing given, nothing saved", rf.remembered_settings(P.parse_args([]), rs, None, HOME) == {})
 rf.CONFIG_PATH.unlink()
 
+# --- runner hints ---
+wr = rf.Runner("System Wine", "wine", Path("/usr/bin/wine"))
+h = rf.runner_hints(wr, which=lambda name: None)
+check("hint: missing ntlm_auth suggests winbind", len(h) == 1 and "sudo apt install winbind" in h[0], h)
+check("hint: none when ntlm_auth is installed", rf.runner_hints(wr, which=lambda name: "/usr/bin/" + name) == [])
+check("hint: not shown for Proton", rf.runner_hints(rf.Runner("Proton", "proton", Path("/x/proton")), which=lambda n: None) == [])
+
 # --- block real keys ---
 bc = HOME / "block.json"
 bc.write_text(json.dumps({"block_real_keys": "mouselook"})); check("block: saved mode loads", rf.load_saved_config(bc).get("block_real_keys") == "mouselook")
@@ -340,6 +353,116 @@ check("cli: show-defaults points to --show-bindings", "see --show-bindings" in r
 rb6 = cli("--reset-bindings")
 check("cli: reset all removes bindings", rb6.returncode == 0 and "bindings" not in json.loads(rf.CONFIG_PATH.read_text()), rb6.stdout + rb6.stderr)
 rf.CONFIG_PATH.unlink()
+
+# --- Steam Deck / SteamOS ---
+osr = HOME / "os-release"
+osr.write_text('NAME="SteamOS"\nID=steamos\nID_LIKE=arch\n')
+check("steamos: os-release ID read", rf.os_release_id(osr) == "steamos")
+check("steamos: missing os-release -> ''", rf.os_release_id(HOME / "nope") == "")
+saved_osr, saved_env = rf.OS_RELEASE, {k: os.environ.pop(k, None) for k in ("XDG_CURRENT_DESKTOP", "GAMESCOPE_WAYLAND_DISPLAY", "WAYLAND_DISPLAY", "XDG_SESSION_TYPE")}
+rf.OS_RELEASE = osr
+check("steamos: detected", rf.is_steamos())
+os.environ["XDG_SESSION_TYPE"] = "wayland"; os.environ["WAYLAND_DISPLAY"] = "wayland-0"
+check("steamos: auto backend is x11 even on Wayland (Desktop Mode)", rf.resolve_backend("auto") == "x11")
+check("steamos: explicit backend kept", rf.resolve_backend("evdev") == "evdev")
+check("steamos: evdev worker refused with a hint", raises(lambda: rf.run_evdev(None, None, False)))
+osr.write_text("ID=ubuntu\n")
+check("steamos: other distro not SteamOS", not rf.is_steamos())
+check("steamos: plain Wayland still picks evdev", rf.resolve_backend("auto") == "evdev")
+os.environ["XDG_CURRENT_DESKTOP"] = "gamescope"
+check("gamescope: detected from XDG_CURRENT_DESKTOP", rf.in_gamescope_session())
+check("gamescope: auto backend is x11", rf.resolve_backend("auto") == "x11")
+del os.environ["XDG_CURRENT_DESKTOP"]; os.environ["GAMESCOPE_WAYLAND_DISPLAY"] = "gamescope-0"
+check("gamescope: detected from GAMESCOPE_WAYLAND_DISPLAY", rf.in_gamescope_session())
+rf.OS_RELEASE = saved_osr
+for k, v in saved_env.items():
+    os.environ.pop(k, None)
+    if v is not None:
+        os.environ[k] = v
+check("gamescope: not detected on a normal desktop", not rf.in_gamescope_session())
+
+# The wrapper runs without a terminal in Gaming Mode and logs its output.
+rws = cli("--create-shortcuts")
+rf.CONFIG_PATH.unlink(missing_ok=True)  # behave like a first run
+wtxt = rf.WRAPPER_SCRIPT.read_text() if rf.WRAPPER_SCRIPT.exists() else ""
+check("wrapper: gamescope check and log file", rws.returncode == 0 and "in_gamescope" in wtxt and str(rf.WRAPPER_LOG) in wtxt, wtxt[-400:])
+fakebin = HOME / "fakebin"; fakebin.mkdir(exist_ok=True)
+mkexe(fakebin / "python3", "#!/bin/sh\necho \"ran $*\"\n[ -t 1 ] && echo tty || echo notty\n")
+mkexe(fakebin / "x-terminal-emulator", "#!/bin/sh\necho TERMINAL-OPENED\n")
+rf.WRAPPER_LOG.unlink(missing_ok=True)
+gw = subprocess.run(["bash", str(rf.WRAPPER_SCRIPT), "--sensitivity", "2"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                    env=dict(os.environ, PATH=f"{fakebin}:{os.environ['PATH']}", XDG_CURRENT_DESKTOP="gamescope"))
+logtxt = rf.WRAPPER_LOG.read_text() if rf.WRAPPER_LOG.exists() else ""
+check("wrapper: Gaming Mode first run skips the terminal, output in last-run.log",
+      gw.stdout == "" and "--sensitivity 2" in logtxt and "TERMINAL-OPENED" not in logtxt, gw.stdout + logtxt)
+gw2 = subprocess.run(["bash", str(rf.WRAPPER_SCRIPT)], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                     env=dict(os.environ, PATH=f"{fakebin}:{os.environ['PATH']}", XDG_CURRENT_DESKTOP="KDE"))
+check("wrapper: desktop first run still opens a terminal", "TERMINAL-OPENED" in gw2.stdout, gw2.stdout + gw2.stderr)
+
+# python-xlib installed with --install-xlib is found and removed by --cleanup.
+fake_xlib = rf.USER_LIBS / "Xlib"
+(fake_xlib / "ext").mkdir(parents=True, exist_ok=True)
+(fake_xlib / "__init__.py").write_text("X = XK = display = 'user-libs'\n")
+(fake_xlib / "ext" / "__init__.py").write_text("xtest = 'user-libs'\n")
+probe = subprocess.run([sys.executable, "-I", "-S", "-c",
+                        "import importlib.util,sys; s=importlib.util.spec_from_file_location('rf', sys.argv[1]); m=importlib.util.module_from_spec(s); "
+                        "sys.modules['rf']=m; s.loader.exec_module(m); print(m.import_xlib()[0])", str(SCRIPT)], capture_output=True, text=True)
+check("install-xlib: import_xlib uses the user copy", probe.stdout.strip() == "user-libs", probe.stdout + probe.stderr)
+check("install-xlib: listed in --help", "--install-xlib" in cli("--help").stdout)
+class FakeTTY(io.StringIO):
+    def isatty(self):
+        return True
+real_in, real_out = sys.stdin, sys.stdout
+sys.stdin, sys.stdout = FakeTTY("y\n"), FakeTTY()
+try:
+    rf.handle_cleanup(False, HOME / "no-steam")
+finally:
+    out_cl, sys.stdin, sys.stdout = sys.stdout.getvalue(), real_in, real_out
+check("cleanup: removes the user python-xlib and last-run.log", not rf.USER_LIBS.exists() and not rf.WRAPPER_LOG.exists()
+      and not rf.WRAPPER_SCRIPT.exists(), out_cl)
+
+# --- Patch 4.9: renamed game files, runner order, Steam account, renderer hint ---
+def runner_named(n):
+    return rf.Runner(**{**{f: None for f in rf.Runner.__dataclass_fields__}, "name": n, "kind": "proton", "executable": HOME / "x"})
+order = [r.name for r in sorted(map(runner_named, ["Proton Hotfix", "Proton - Experimental", "Proton 9.0", "GE-Proton9-27",
+                                                  "Proton 10.0", "GE-Proton10-3", "System Wine", "GE-Proton10-25"]), key=rf.runner_preference)]
+check("runners: ranked System Wine, GE/stable newest, Experimental, then Hotfix", order == [
+      "System Wine", "GE-Proton10-25", "GE-Proton10-3", "Proton 10.0", "GE-Proton9-27", "Proton 9.0", "Proton - Experimental", "Proton Hotfix"], order)
+sc = HOME / "steam-client"; (sc / "config").mkdir(parents=True, exist_ok=True)
+(sc / "config/loginusers.vdf").write_text('"users"\n{\n "76561197960265729"\n {\n  "MostRecent" "0"\n  "Timestamp" "200"\n }\n'
+                                         ' "76561197960265730"\n {\n  "MostRecent" "1"\n  "Timestamp" "100"\n }\n}\n')
+check("steam: most recent sign-in wins over a later timestamp", rf.most_recent_steam_account(sc) == "2")
+(sc / "config/loginusers.vdf").write_text('"users"\n{\n}\n')
+check("steam: no sign-ins -> None", rf.most_recent_steam_account(sc) is None)
+check("steam: missing loginusers.vdf -> None", rf.most_recent_steam_account(HOME / "nope") is None)
+newi = HOME / "new-install"; (newi / "Data").mkdir(parents=True, exist_ok=True)
+check("install: new names missing reported with both names", any("Epitaph Launcher.exe (or the older Re-Fragment Launcher.exe)" in p
+      for p in rf.check_installation(HOME / "no-prefix", newi)))
+(newi / "Epitaph Launcher.exe").write_text(""); (newi / "Data/Epitaph.exe").write_text("")
+check("install: renamed launcher found", rf.launcher_name(newi) == "Epitaph Launcher.exe")
+check("install: renamed files accepted", not any("Missing required file" in p for p in rf.check_installation(HOME / "no-prefix", newi)))
+oldi = HOME / "old-install"; oldi.mkdir(exist_ok=True); (oldi / "Re-Fragment Launcher.exe").write_text("")
+check("install: old launcher name still found", rf.launcher_name(oldi) == "Re-Fragment Launcher.exe")
+check("install: default launcher name is the new one", rf.launcher_name(HOME / "empty") == "Epitaph Launcher.exe")
+(newi / "Settings/Public").mkdir(parents=True, exist_ok=True)
+for backend, hinted in (("DX12", True), ("auto", True), ("vulkan", False)):
+    (newi / "Settings/Public/settings.xml").write_text(f"<settings><backend> {backend} </backend></settings>")
+    check(f"renderer: {backend} {'hinted' if hinted else 'quiet'}", bool(rf.renderer_hints(newi)) == hinted)
+check("renderer: no settings file -> quiet", rf.renderer_hints(oldi) == [])
+(newi / "Settings/Public/settings.xml").write_text("<settings><backend>auto</backend></settings>")
+check("renderer: auto quiet for Wine", rf.renderer_hints(newi, "wine") == [])
+(newi / "Settings/Public/settings.xml").write_text("<settings><backend>dx12</backend></settings>")
+check("renderer: dx12 hinted for Wine too", bool(rf.renderer_hints(newi, "wine")))
+osr2 = HOME / "os-release-quoted"; osr2.write_text('NAME="SteamOS"\nID="steamos"\n')
+wt = rf.build_wrapper_script(HOME / "c.py", [], rf.CONFIG_PATH)
+fn = wt[wt.index("is_steamos() {"):]; fn = fn[:fn.index("\n}") + 2].replace("/etc/os-release", str(osr2))
+check("wrapper: SteamOS check accepts quoted ID", subprocess.run(["bash", "-c", fn + "\nis_steamos"]).returncode == 0, fn)
+osr2.write_text("ID=steamos-like\n")
+check("wrapper: SteamOS check rejects other IDs", subprocess.run(["bash", "-c", fn + "\nis_steamos"]).returncode == 1)
+osr2.write_text('ID="steamos"\n')
+saved_osr = rf.OS_RELEASE; rf.OS_RELEASE = osr2
+check("steamos: quoted ID detected in Python too", rf.is_steamos())
+rf.OS_RELEASE = saved_osr
 
 print(f"\n{failures} failure(s)")
 sys.exit(1 if failures else 0)
